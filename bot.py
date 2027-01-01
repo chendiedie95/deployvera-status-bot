@@ -32,6 +32,7 @@ from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -577,10 +578,21 @@ def _allowed(update: Update) -> bool:
 
 
 async def _send_status(message):
-    msg = await message.reply_text("正在查…", reply_markup=MAIN_KEYBOARD)
+    # Telegram 不让编辑带底部常驻按键（ReplyKeyboardMarkup）的消息，
+    # 所以“正在查…”不带按键发；编辑失败就删了重发一条。
+    msg = await message.reply_text("正在查…")
     sites, nodes, local, traffic, dates = await asyncio.to_thread(gather_status)
-    await msg.edit_text(format_status(sites, nodes, local, traffic, dates),
-                        reply_markup=status_keyboard())
+    text = format_status(sites, nodes, local, traffic, dates)
+    try:
+        await msg.edit_text(text, reply_markup=status_keyboard())
+    except BadRequest as e:
+        if "message is not modified" in str(e).lower():
+            return
+        try:
+            await msg.delete()
+        except Exception:
+            pass
+        await message.reply_text(text, reply_markup=status_keyboard())
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
