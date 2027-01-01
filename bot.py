@@ -3,8 +3,13 @@
 只做公开 HTTP 检查，不登服务器、不放任何服务器密钥。
 BOT_TOKEN、ALLOWED_USER_ID、SUB_URL 从环境变量读。
 同时在 $PORT 上跑一个健康检查端点（GET / -> ok），满足 DeployVera 要求容器监听端口。
+
+快捷按键：
+- 底部常驻按键“📊 查状态”（回复键盘），一点就查
+- 状态结果下面有“🔄 重新检查”（内联按钮）和“🌐 打开主页”（链接按钮）
 """
 
+import asyncio
 import os
 import threading
 import time
@@ -13,8 +18,15 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
+from telegram.ext import (
+    Application,
+    CallbackQueryHandler,
+    CommandHandler,
+    ContextTypes,
+    MessageHandler,
+    filters,
+)
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "")
 ALLOWED_USER_ID = int(os.environ.get("ALLOWED_USER_ID", "0") or 0)
@@ -32,6 +44,18 @@ SITES = [
     ("订阅", SUB_URL if SUB_URL else "https://sub-cf.jccio.com/"),
 ]
 
+# 底部常驻快捷按键
+MAIN_KEYBOARD = ReplyKeyboardMarkup([["📊 查状态"]], resize_keyboard=True)
+
+
+def status_keyboard():
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔄 重新检查", callback_data="refresh")],
+            [InlineKeyboardButton("🌐 打开主页", url="https://jccio.com/")],
+        ]
+    )
+
 
 def check_one(name, url):
     """返回 (名字, 地址, 是否通, 状态码, 耗时毫秒, 错误信息)。"""
@@ -47,6 +71,11 @@ def check_one(name, url):
         return (name, url, True, e.code, int((time.time() - t0) * 1000), "")
     except Exception as e:
         return (name, url, False, 0, int((time.time() - t0) * 1000), str(e)[:60])
+
+
+def run_status_check():
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        return list(ex.map(lambda s: check_one(*s), SITES))
 
 
 def format_status(results):
@@ -76,8 +105,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _allowed(update):
         return
     await update.message.reply_text(
-        "我是你的状态机器人。发 /status 查主页、订阅、电视站、小说站、音乐站、"
-        "游戏中心是不是在线。"
+        "我是你的状态机器人。点下面的“📊 查状态”或者发 /status，"
+        "查主页、订阅、电视站、小说站、音乐站、游戏中心是不是在线。",
+        reply_markup=MAIN_KEYBOARD,
     )
 
 
@@ -85,9 +115,28 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _allowed(update):
         return
     msg = await update.message.reply_text("正在查…")
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(lambda s: check_one(*s), SITES))
-    await msg.edit_text(format_status(results))
+    results = await asyncio.to_thread(run_status_check)
+    await msg.edit_text(format_status(results), reply_markup=status_keyboard())
+
+
+async def on_text_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not _allowed(update):
+        return
+    if update.message.text == "📊 查状态":
+        await cmd_status(update, context)
+
+
+async def on_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not _allowed(update):
+        await query.answer("这个机器人是私用的")
+        return
+    await query.answer()
+    await query.edit_message_text("正在查…")
+    results = await asyncio.to_thread(run_status_check)
+    await query.edit_message_text(
+        format_status(results), reply_markup=status_keyboard()
+    )
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -117,6 +166,8 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
+    app.add_handler(CallbackQueryHandler(on_refresh, pattern="^refresh$"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_button))
     print("机器人启动", flush=True)
     app.run_polling()
 
