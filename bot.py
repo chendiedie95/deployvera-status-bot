@@ -219,7 +219,7 @@ def get_logs(service, hours=6, limit=15):
             text = (f"{label} 最近 {hours} 小时报错（{len(hits)} 条，最新 {len(shown)} 条）：\n"
                     + "\n".join(shown))
         if folded:
-            text += f"\n（另有 {folded} 条{fold_note}，已折叠）"
+            text += f"\n（另有 {folded} 条 {fold_note}，已折叠）"
         return text[:3800]
     except Exception as e:
         return f"查日志失败：{e}"
