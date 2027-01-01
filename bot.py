@@ -577,7 +577,7 @@ def _allowed(update: Update) -> bool:
 
 
 async def _send_status(message):
-    msg = await message.reply_text("正在查…")
+    msg = await message.reply_text("正在查…", reply_markup=MAIN_KEYBOARD)
     sites, nodes, local, traffic, dates = await asyncio.to_thread(gather_status)
     await msg.edit_text(format_status(sites, nodes, local, traffic, dates),
                         reply_markup=status_keyboard())
@@ -607,10 +607,13 @@ async def on_text_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if t == "📊 查状态":
         await _send_status(update.message)
     elif t == "🎯 查单个":
-        await update.message.reply_text("点一个，只查它：", reply_markup=pick_keyboard())
+        await update.message.reply_text("点一个，只查它：",
+                                        reply_markup=pick_keyboard())
     elif t == "📊 流量统计":
         tr = await asyncio.to_thread(traffic_status)
-        await update.message.reply_text(tr if tr else "查不到流量数据（这台机器上没有 vnstat）")
+        await update.message.reply_text(
+            tr if tr else "查不到流量数据（这台机器上没有 vnstat）",
+            reply_markup=MAIN_KEYBOARD)
     elif t == "🔄 重启节点":
         await update.message.reply_text(
             "重启 sing-box 会断开几秒，正在用的连接会掉一下，确定吗？",
