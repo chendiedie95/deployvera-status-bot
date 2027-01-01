@@ -140,36 +140,77 @@ def logs_result_keyboard(service):
 
 
 LOG_SERVICES = {
-    "sing-box": ("sing-box", ["ERROR", "FATAL"]),
-    "caddy": ("caddy", ['"level":"warn"', '"level":"error"']),
-    "status-bot": ("status-bot", ["ERROR", "Traceback", "WARNING"]),
+    # 服务名：(systemd 单元, 关键字, 折叠关键字, 折叠说明)
+    "sing-box": ("sing-box", ["ERROR", "FATAL"],
+                 "processed invalid connection", "Reality 握手失败，都是探端口的无效连接"),
+    "caddy": ("caddy", ['"level":"warn"', '"level":"error"'],
+              "status-bot/1.0", "机器人自己的检查造成的断开"),
+    "status-bot": ("status-bot", ["ERROR", "Traceback", "WARNING"], None, None),
 }
 LOG_LABELS = {"sing-box": "sing-box", "caddy": "Caddy", "status-bot": "机器人自己"}
+
+
+def _strip_journal(ln):
+    """去掉 journal 前缀，返回 (时间 "Jan 01 06:04:45", 内容)。"""
+    m = re.match(r"^([A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2}) \S+ \S+: (.*)$", ln)
+    if m:
+        return m.group(1), m.group(2)
+    return "", ln
 
 
 def get_logs(service, hours=6, limit=15):
     """查某服务的报错日志。journalctl 的 -p 过滤对 sing-box/Caddy 没用
     （它们写 INFO 级日志，ERROR 只在文本里），所以按文本关键字筛。
-    Reality 握手失败基本都是探端口的无效连接（包括机器人自己的端口检查），
-    单独计数折叠，不占条数。返回一段可直接发的文本。"""
+    已知的自产噪音（机器人自己的端口检查、状态检查）单独计数折叠，不占条数。
+    返回一段可直接发的文本。"""
     try:
-        name, keywords = LOG_SERVICES[service]
+        name, keywords, fold_key, fold_note = LOG_SERVICES[service]
         out = subprocess.run(
             ["journalctl", "-u", name, "--no-pager",
              "--since", f"{hours} hours ago", "-n", "300"],
             capture_output=True, text=True, timeout=15)
+        raw = [ln for ln in out.stdout.splitlines()
+               if ln.strip() and not ln.startswith("-- ")]
         hits = []
         folded = 0
-        for ln in out.stdout.splitlines():
-            if not ln.strip() or ln.startswith("-- "):
-                continue
-            if "processed invalid connection" in ln:
+        i = 0
+        while i < len(raw):
+            if fold_key and fold_key in raw[i]:
                 folded += 1
+                i += 1
                 continue
-            if any(k in ln for k in keywords):
-                # 去掉 journal 前缀（时间 主机 服务名:），只留时间和内容
-                ln = re.sub(r"^[A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \S+ \S+: ", "", ln)
-                hits.append(ln[:160])
+            ts, msg = _strip_journal(raw[i])
+            time_short = ts[7:] if len(ts) > 7 else ts  # "06:04:45"
+            if service == "status-bot" and "Traceback (most recent call last):" in msg:
+                # 收集整个 traceback 块，只取最后一行（异常本身）
+                exc = ""
+                j = i + 1
+                while j < len(raw):
+                    _, m2 = _strip_journal(raw[j])
+                    if m2.startswith((" ", "\t", "File ")):
+                        j += 1
+                        continue
+                    exc = m2
+                    break
+                hits.append(f"{time_short} Traceback: {exc or '（无详情）'}")
+                i = j + 1 if exc else j
+                continue
+            if (service == "caddy" and msg.startswith("{")
+                    and any(k in msg for k in keywords)):
+                try:
+                    d = json.loads(msg)
+                    err = d.get("error", "")
+                    line = f"{time_short} {d.get('logger', '')}: {d.get('msg', '')}"
+                    if err:
+                        line += f" — {err}"
+                    hits.append(line[:200])
+                    i += 1
+                    continue
+                except Exception:
+                    pass
+            if any(k in msg for k in keywords):
+                hits.append(f"{time_short} {msg}"[:200])
+            i += 1
         label = LOG_LABELS[service]
         if not hits:
             text = f"✅ {label} 最近 {hours} 小时没有报错"
@@ -178,7 +219,7 @@ def get_logs(service, hours=6, limit=15):
             text = (f"{label} 最近 {hours} 小时报错（{len(hits)} 条，最新 {len(shown)} 条）：\n"
                     + "\n".join(shown))
         if folded:
-            text += f"\n（另有 {folded} 条 Reality 握手失败，都是探端口的无效连接，已折叠）"
+            text += f"\n（另有 {folded} 条{fold_note}，已折叠）"
         return text[:3800]
     except Exception as e:
         return f"查日志失败：{e}"
