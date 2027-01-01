@@ -10,6 +10,7 @@ BOT_TOKEN、ALLOWED_USER_ID、SUB_URL 从环境变量读。
 - “🎯 查单个”：点一个站/节点，只查它
 - “📊 流量统计”：云悠流量（读 vnstat）：本周期（每月 18 号重置）+ 自这次开机以来
 - “🔄 重启节点”：重启 sing-box，要点两次确认才执行
+- “📋 查日志”：查 sing-box / Caddy / 机器人自己最近 6 小时的报错（journalctl）
 
 定时巡查：每 5 分钟自动查一轮，某项连续 2 次不通就推一条“挂了”，
 恢复了再推一条“恢复了”，平时不打扰。
@@ -74,7 +75,7 @@ KEY_DATES = [
 
 # 底部常驻快捷按键
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
-    [["📊 查状态", "🎯 查单个"], ["📊 流量统计", "🔄 重启节点"]],
+    [["📊 查状态", "🎯 查单个"], ["📊 流量统计", "🔄 重启节点"], ["📋 查日志"]],
     resize_keyboard=True,
 )
 
@@ -116,6 +117,70 @@ def reboot_keyboard():
             InlineKeyboardButton("❌ 取消", callback_data="reboot:no"),
         ]]
     )
+
+
+def logs_keyboard():
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("sing-box", callback_data="logs:sing-box"),
+             InlineKeyboardButton("Caddy", callback_data="logs:caddy")],
+            [InlineKeyboardButton("机器人自己", callback_data="logs:status-bot")],
+        ]
+    )
+
+
+def logs_result_keyboard(service):
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔄 再查这个", callback_data="logs:" + service)],
+            [InlineKeyboardButton("↩️ 换一个", callback_data="logs:back")],
+        ]
+    )
+
+
+LOG_SERVICES = {
+    "sing-box": ("sing-box", ["ERROR", "FATAL"]),
+    "caddy": ("caddy", ['"level":"warn"', '"level":"error"']),
+    "status-bot": ("status-bot", ["ERROR", "Traceback", "WARNING"]),
+}
+LOG_LABELS = {"sing-box": "sing-box", "caddy": "Caddy", "status-bot": "机器人自己"}
+
+
+def get_logs(service, hours=6, limit=15):
+    """查某服务的报错日志。journalctl 的 -p 过滤对 sing-box/Caddy 没用
+    （它们写 INFO 级日志，ERROR 只在文本里），所以按文本关键字筛。
+    Reality 握手失败基本都是探端口的无效连接（包括机器人自己的端口检查），
+    单独计数折叠，不占条数。返回一段可直接发的文本。"""
+    try:
+        name, keywords = LOG_SERVICES[service]
+        out = subprocess.run(
+            ["journalctl", "-u", name, "--no-pager",
+             "--since", f"{hours} hours ago", "-n", "300"],
+            capture_output=True, text=True, timeout=15)
+        hits = []
+        folded = 0
+        for ln in out.stdout.splitlines():
+            if not ln.strip() or ln.startswith("-- "):
+                continue
+            if "processed invalid connection" in ln:
+                folded += 1
+                continue
+            if any(k in ln for k in keywords):
+                # 去掉 journal 前缀（时间 主机 服务名:），只留时间和内容
+                ln = re.sub(r"^[A-Z][a-z]{2} \d{1,2} \d{2}:\d{2}:\d{2} \S+ \S+: ", "", ln)
+                hits.append(ln[:160])
+        label = LOG_LABELS[service]
+        if not hits:
+            text = f"✅ {label} 最近 {hours} 小时没有报错"
+        else:
+            shown = hits[-limit:]
+            text = (f"{label} 最近 {hours} 小时报错（{len(hits)} 条，最新 {len(shown)} 条）：\n"
+                    + "\n".join(shown))
+        if folded:
+            text += f"\n（另有 {folded} 条 Reality 握手失败，都是探端口的无效连接，已折叠）"
+        return text[:3800]
+    except Exception as e:
+        return f"查日志失败：{e}"
 
 
 def check_site(name, url):
@@ -481,7 +546,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "我是你的状态机器人。底部按键：查状态（查全部）、查单个（点一个站只查它）、"
-        "流量统计、重启节点（要点两次确认）。"
+        "流量统计、重启节点（要点两次确认）、查日志。"
         "我每 5 分钟自动巡查一次，哪个挂了、恢复了会推你。",
         reply_markup=MAIN_KEYBOARD,
     )
@@ -508,6 +573,9 @@ async def on_text_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "重启 sing-box 会断开几秒，正在用的连接会掉一下，确定吗？",
             reply_markup=reboot_keyboard())
+    elif t == "📋 查日志":
+        await update.message.reply_text("查哪个的报错（最近 6 小时）：",
+                                        reply_markup=logs_keyboard())
 
 
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -551,6 +619,18 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "reboot:no":
         await query.answer()
         await query.edit_message_text("已取消，没动。")
+    elif data == "logs:back":
+        await query.answer()
+        await query.edit_message_text("查哪个的报错（最近 6 小时）：",
+                                      reply_markup=logs_keyboard())
+    elif data.startswith("logs:"):
+        await query.answer()
+        service = data.split(":", 1)[1]
+        if service not in LOG_SERVICES:
+            return
+        await query.edit_message_text("正在查日志…")
+        text = await asyncio.to_thread(get_logs, service)
+        await query.edit_message_text(text, reply_markup=logs_result_keyboard(service))
 
 
 class HealthHandler(BaseHTTPRequestHandler):
