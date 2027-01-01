@@ -5,23 +5,28 @@
 BOT_TOKEN、ALLOWED_USER_ID、SUB_URL 从环境变量读。
 同时在 $PORT 上跑一个健康检查端点（GET / -> ok），满足 DeployVera 要求容器监听端口。
 
-快捷按键：
-- 底部常驻按键“📊 查状态”（回复键盘），一点就查
-- 状态结果下面有“🔄 重新检查”（内联按钮）和“🌐 打开主页”（链接按钮）
+快捷按键（底部常驻回复键盘）：
+- “📊 查状态”：查全部
+- “🎯 查单个”：点一个站/节点，只查它
+- “📊 本月流量”：云悠本月流量（读 vnstat）
+- “🔄 重启节点”：重启 sing-box，要点两次确认才执行
 
 定时巡查：每 5 分钟自动查一轮，某项连续 2 次不通就推一条“挂了”，
 恢复了再推一条“恢复了”，平时不打扰。
 """
 
 import asyncio
+import json
 import os
 import shutil
 import socket
+import subprocess
 import threading
 import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, Update
@@ -40,6 +45,9 @@ PORT = int(os.environ.get("PORT", "8080") or 8080)
 SUB_URL = os.environ.get("SUB_URL", "")
 WATCH_INTERVAL = int(os.environ.get("WATCH_INTERVAL", "300") or 300)
 
+# 云悠每月流量额度（GB），只用来算“还剩多少”
+YUNYOU_QUOTA_GB = 700
+
 # （名字，地址）：SUB_URL 设了就用带鉴权的订阅链接直查，否则只探 Worker 根路径
 SITES = [
     ("主页", "https://jccio.com/"),
@@ -49,15 +57,26 @@ SITES = [
     ("游戏中心", "https://game.jccio.com/"),
     ("简历", "https://chenjian.cv/"),
 ]
+SITE_URLS = dict(SITES)
 # 节点端口直连（TCP 层，不用任何密钥）
 NODES = [
     ("东京", "tokyo.jccio.com", 443),
     ("云悠", "yunyoo.jccio.com", 443),
     ("圣何塞", "sanjose.jccio.com", 443),
 ]
+NODE_ADDRS = {n: (h, p) for n, h, p in NODES}
+# 关键到期日
+KEY_DATES = [
+    ("Hax", date(2027, 1, 6)),
+    ("圣何塞", date(2027, 1, 13)),
+    ("云悠", date(2027, 1, 18)),
+]
 
 # 底部常驻快捷按键
-MAIN_KEYBOARD = ReplyKeyboardMarkup([["📊 查状态"]], resize_keyboard=True)
+MAIN_KEYBOARD = ReplyKeyboardMarkup(
+    [["📊 查状态", "🎯 查单个"], ["📊 本月流量", "🔄 重启节点"]],
+    resize_keyboard=True,
+)
 
 
 def status_keyboard():
@@ -66,6 +85,36 @@ def status_keyboard():
             [InlineKeyboardButton("🔄 重新检查", callback_data="refresh")],
             [InlineKeyboardButton("🌐 打开主页", url="https://jccio.com/")],
         ]
+    )
+
+
+def pick_keyboard():
+    rows = []
+    items = [("site:" + n, n) for n, _ in SITES]
+    items.append(("site:订阅", "订阅"))
+    items += [("node:" + n, n + " 443") for n, _, _ in NODES]
+    for i in range(0, len(items), 2):
+        row = [InlineKeyboardButton(label, callback_data="one:" + key)
+               for key, label in items[i:i + 2]]
+        rows.append(row)
+    return InlineKeyboardMarkup(rows)
+
+
+def one_keyboard(data):
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("🔄 再查这个", callback_data=data)],
+            [InlineKeyboardButton("↩️ 查全部", callback_data="all")],
+        ]
+    )
+
+
+def reboot_keyboard():
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("✅ 确认重启", callback_data="reboot:yes"),
+            InlineKeyboardButton("❌ 取消", callback_data="reboot:no"),
+        ]]
     )
 
 
@@ -134,6 +183,15 @@ def check_port(name, host, port):
                 "code": 0, "ms": int((time.time() - t0) * 1000), "detail": str(e)[:60]}
 
 
+def check_one(kind, name):
+    if kind == "site":
+        if name == "订阅":
+            return check_subscription()
+        return check_site(name, SITE_URLS[name])
+    host, port = NODE_ADDRS[name]
+    return check_port(name, host, port)
+
+
 def run_all_checks():
     with ThreadPoolExecutor(max_workers=10) as ex:
         site_futures = [ex.submit(check_site, n, u) for n, u in SITES]
@@ -171,27 +229,128 @@ def local_status():
         return None
 
 
-def format_status(sites, nodes, local=None):
+def _fmt_gb(nbytes):
+    g = nbytes / (1024 ** 3)
+    return f"{g:.1f}GB" if g < 100 else f"{g:.0f}GB"
+
+
+def parse_traffic(json_text):
+    """从 vnstat --json m 的输出里算本月流量，算不出返回 None。"""
+    try:
+        data = json.loads(json_text)
+        ifaces = data.get("interfaces") or []
+        if not ifaces:
+            return None
+
+        def total(iface):
+            t = iface.get("traffic", {}).get("total", {})
+            return t.get("rx", 0) + t.get("tx", 0)
+
+        iface = max(ifaces, key=total)
+        now = time.localtime()
+        cur = None
+        for m in iface.get("traffic", {}).get("month", []):
+            d = m.get("date", {})
+            if d.get("year") == now.tm_year and d.get("month") == now.tm_mon:
+                cur = m
+                break
+        if cur is None:
+            return None
+        rx, tx = cur.get("rx", 0), cur.get("tx", 0)
+        used = rx + tx
+        left = YUNYOU_QUOTA_GB * (1024 ** 3) - used
+        return (f"本月已用 {_fmt_gb(used)}（入站 {_fmt_gb(rx)} / 出站 {_fmt_gb(tx)}）"
+                f"，剩约 {_fmt_gb(left)}（{YUNYOU_QUOTA_GB}GB/月）")
+    except Exception:
+        return None
+
+
+def traffic_status():
+    """本月流量（读 vnstat），没有 vnstat 或算不出就返回 None。"""
+    try:
+        vnstat = shutil.which("vnstat") or "/usr/bin/vnstat"
+        out = subprocess.run([vnstat, "--json", "m"], capture_output=True,
+                             text=True, timeout=10)
+        return parse_traffic(out.stdout)
+    except Exception:
+        return None
+
+
+def dates_status():
+    """关键到期日。"""
+    today = date.today()
+    lines = []
+    for name, d in KEY_DATES:
+        n = (d - today).days
+        if n > 0:
+            lines.append(f"{name}：{d.month}月{d.day}日（还剩 {n} 天）")
+        elif n == 0:
+            lines.append(f"{name}：{d.month}月{d.day}日（今天到期）")
+        else:
+            lines.append(f"{name}：{d.month}月{d.day}日（已过期 {-n} 天）")
+    return lines
+
+
+def do_restart():
+    """重启 sing-box，返回 (成功与否, 说明)。"""
+    try:
+        subprocess.run(["systemctl", "restart", "sing-box"], capture_output=True,
+                       text=True, timeout=30)
+    except Exception as e:
+        return False, f"重启命令没跑起来：{str(e)[:60]}"
+    time.sleep(3)
+    try:
+        r = subprocess.run(["systemctl", "is-active", "sing-box"], capture_output=True,
+                           text=True, timeout=10)
+        state = r.stdout.strip()
+    except Exception as e:
+        return False, f"查不到状态：{str(e)[:60]}"
+    if state != "active":
+        return False, f"服务状态是 {state}，没起来"
+    try:
+        with socket.create_connection(("127.0.0.1", 443), timeout=5):
+            pass
+        return True, "状态 active，443 端口通"
+    except Exception as e:
+        return False, f"服务 active 但 443 不通：{str(e)[:60]}"
+
+
+def gather_status():
+    sites, nodes = run_all_checks()
+    return sites, nodes, local_status(), traffic_status(), dates_status()
+
+
+def _format_one_line(r):
+    if r["key"].startswith("node:"):
+        if r["ok"]:
+            return f"✅ {r['name']} 443 — 通 · {r['ms']}ms"
+        return f"❌ {r['name']} 443 — 不通 · {r['detail']}"
+    if r["ok"]:
+        extra = "（需鉴权）" if r["code"] in (401, 403) else ""
+        icon = "✅" if r["code"] < 400 else "🟡"
+        detail = f" · {r['detail']}" if r["detail"] else ""
+        return f"{icon} {r['name']} — {r['code']}{extra} · {r['ms']}ms{detail}"
+    return f"❌ {r['name']} — 不通 · {r['detail']}"
+
+
+def format_status(sites, nodes, local=None, traffic=None, dates=None):
     now = time.strftime("%m-%d %H:%M", time.localtime())
     all_ok = all(r["ok"] for r in sites + nodes)
     lines = [("✅ 全部在线 " if all_ok else "⚠️ 有服务异常 ") + now]
     for r in sites:
-        if r["ok"]:
-            extra = "（需鉴权）" if r["code"] in (401, 403) else ""
-            icon = "✅" if r["code"] < 400 else "🟡"
-            detail = f" · {r['detail']}" if r["detail"] else ""
-            lines.append(f"{icon} {r['name']} — {r['code']}{extra} · {r['ms']}ms{detail}")
-        else:
-            lines.append(f"❌ {r['name']} — 不通 · {r['detail']}")
+        lines.append(_format_one_line(r))
     lines.append("— 节点端口 —")
     for r in nodes:
-        if r["ok"]:
-            lines.append(f"✅ {r['name']} 443 — 通 · {r['ms']}ms")
-        else:
-            lines.append(f"❌ {r['name']} 443 — 不通 · {r['detail']}")
+        lines.append(_format_one_line(r))
     if local:
         lines.append("— 本机 —")
         lines.append(local)
+    if traffic:
+        lines.append("— 流量 —")
+        lines.append(traffic)
+    if dates:
+        lines.append("— 到期 —")
+        lines.extend(dates)
     return "\n".join(lines)
 
 
@@ -251,8 +410,8 @@ def _allowed(update: Update) -> bool:
 
 async def _send_status(message):
     msg = await message.reply_text("正在查…")
-    sites, nodes = await asyncio.to_thread(run_all_checks)
-    await msg.edit_text(format_status(sites, nodes, local_status()),
+    sites, nodes, local, traffic, dates = await asyncio.to_thread(gather_status)
+    await msg.edit_text(format_status(sites, nodes, local, traffic, dates),
                         reply_markup=status_keyboard())
 
 
@@ -260,8 +419,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _allowed(update):
         return
     await update.message.reply_text(
-        "我是你的状态机器人。点下面的“📊 查状态”或者发 /status，"
-        "查网站、订阅和节点端口是不是在线，还能看本机负载和内存。"
+        "我是你的状态机器人。底部按键：查状态（查全部）、查单个（点一个站只查它）、"
+        "本月流量、重启节点（要点两次确认）。"
         "我每 5 分钟自动巡查一次，哪个挂了、恢复了会推你。",
         reply_markup=MAIN_KEYBOARD,
     )
@@ -276,20 +435,61 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def on_text_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not _allowed(update):
         return
-    if update.message.text == "📊 查状态":
+    t = update.message.text
+    if t == "📊 查状态":
         await _send_status(update.message)
+    elif t == "🎯 查单个":
+        await update.message.reply_text("点一个，只查它：", reply_markup=pick_keyboard())
+    elif t == "📊 本月流量":
+        tr = await asyncio.to_thread(traffic_status)
+        await update.message.reply_text(tr if tr else "查不到流量数据（这台机器上没有 vnstat）")
+    elif t == "🔄 重启节点":
+        await update.message.reply_text(
+            "重启 sing-box 会断开几秒，正在用的连接会掉一下，确定吗？",
+            reply_markup=reboot_keyboard())
 
 
-async def on_refresh(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     if not _allowed(update):
         await query.answer("这个机器人是私用的")
         return
-    await query.answer()
-    await query.edit_message_text("正在查…")
-    sites, nodes = await asyncio.to_thread(run_all_checks)
-    await query.edit_message_text(format_status(sites, nodes, local_status()),
-                                  reply_markup=status_keyboard())
+    data = query.data
+    if data == "refresh":
+        await query.answer()
+        await query.edit_message_text("正在查…")
+        sites, nodes, local, traffic, dates = await asyncio.to_thread(gather_status)
+        await query.edit_message_text(format_status(sites, nodes, local, traffic, dates),
+                                      reply_markup=status_keyboard())
+    elif data == "all":
+        await query.answer()
+        await query.edit_message_text("正在查…")
+        sites, nodes, local, traffic, dates = await asyncio.to_thread(gather_status)
+        await query.edit_message_text(format_status(sites, nodes, local, traffic, dates),
+                                      reply_markup=status_keyboard())
+    elif data.startswith("one:"):
+        await query.answer()
+        _, kind, name = data.split(":", 2)
+        await query.edit_message_text("正在查…")
+        try:
+            r = await asyncio.to_thread(check_one, kind, name)
+        except Exception as e:
+            r = {"key": kind + ":" + name, "name": name, "ok": False,
+                 "code": 0, "ms": 0, "detail": str(e)[:60]}
+        now = time.strftime("%m-%d %H:%M", time.localtime())
+        await query.edit_message_text(_format_one_line(r) + "  " + now,
+                                      reply_markup=one_keyboard(data))
+    elif data == "reboot:yes":
+        await query.answer()
+        await query.edit_message_text("正在重启 sing-box…")
+        ok, detail = await asyncio.to_thread(do_restart)
+        if ok:
+            await query.edit_message_text(f"✅ sing-box 已重启，{detail}")
+        else:
+            await query.edit_message_text(f"❌ 重启失败：{detail}")
+    elif data == "reboot:no":
+        await query.answer()
+        await query.edit_message_text("已取消，没动。")
 
 
 class HealthHandler(BaseHTTPRequestHandler):
@@ -319,7 +519,7 @@ def main():
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_start))
     app.add_handler(CommandHandler("status", cmd_status))
-    app.add_handler(CallbackQueryHandler(on_refresh, pattern="^refresh$"))
+    app.add_handler(CallbackQueryHandler(on_callback))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text_button))
     print("机器人启动", flush=True)
     app.run_polling()
