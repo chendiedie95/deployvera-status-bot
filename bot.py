@@ -8,7 +8,7 @@ BOT_TOKEN、ALLOWED_USER_ID、SUB_URL 从环境变量读。
 快捷按键（底部常驻回复键盘）：
 - “📊 查状态”：查全部
 - “🎯 查单个”：点一个站/节点，只查它
-- “📊 本月流量”：云悠本月流量（读 vnstat）
+- “📊 流量统计”：云悠流量（读 vnstat）：本周期（每月 18 号重置）+ 自这次开机以来
 - “🔄 重启节点”：重启 sing-box，要点两次确认才执行
 
 定时巡查：每 5 分钟自动查一轮，某项连续 2 次不通就推一条“挂了”，
@@ -74,7 +74,7 @@ KEY_DATES = [
 
 # 底部常驻快捷按键
 MAIN_KEYBOARD = ReplyKeyboardMarkup(
-    [["📊 查状态", "🎯 查单个"], ["📊 本月流量", "🔄 重启节点"]],
+    [["📊 查状态", "🎯 查单个"], ["📊 流量统计", "🔄 重启节点"]],
     resize_keyboard=True,
 )
 
@@ -214,17 +214,13 @@ def local_status():
                 elif line.startswith("MemAvailable:"):
                     mem_avail = int(line.split()[1]) // 1024
         du = shutil.disk_usage("/")
-        with open("/proc/uptime") as f:
-            up = float(f.read().split()[0])
-        days, rem = divmod(int(up), 86400)
-        hours, rem = divmod(rem, 3600)
-        up_str = f"{days} 天 {hours} 小时" if days else f"{hours} 小时 {rem // 60} 分"
+        up = uptime_str()
         if mem_total and mem_avail is not None:
             mem_str = f"{(mem_total - mem_avail) / 1024:.1f}G/{mem_total / 1024:.1f}G"
         else:
             mem_str = "?"
         return (f"负载 {load:.2f} · 内存 {mem_str} · "
-                f"磁盘 {du.used // (1024 ** 3)}G/{du.total // (1024 ** 3)}G · 运行 {up_str}")
+                f"磁盘 {du.used // (1024 ** 3)}G/{du.total // (1024 ** 3)}G · 运行 {up or '?'}")
     except Exception:
         return None
 
@@ -234,8 +230,25 @@ def _fmt_gb(nbytes):
     return f"{g:.1f}GB" if g < 100 else f"{g:.0f}GB"
 
 
-def parse_traffic(json_text):
-    """从 vnstat --json m 的输出里算本月流量，算不出返回 None。"""
+def cycle_bounds(today):
+    """流量周期：每月 18 号重置。返回 (周期开始, 周期结束)。"""
+    if today.day >= 18:
+        start = today.replace(day=18)
+    else:
+        if today.month == 1:
+            start = today.replace(year=today.year - 1, month=12, day=18)
+        else:
+            start = today.replace(month=today.month - 1, day=18)
+    if start.month == 12:
+        end = start.replace(year=start.year + 1, month=1, day=17)
+    else:
+        end = start.replace(month=start.month + 1, day=17)
+    return start, end
+
+
+def parse_traffic_cycle(json_text):
+    """从 vnstat --json d 的日数据里算本周期（18 号起）流量。
+    返回 (开始, 结束, 入站字节, 出站字节, 合计字节, 剩余字节)，算不出返回 None。"""
     try:
         data = json.loads(json_text)
         ifaces = data.get("interfaces") or []
@@ -247,33 +260,81 @@ def parse_traffic(json_text):
             return t.get("rx", 0) + t.get("tx", 0)
 
         iface = max(ifaces, key=total)
-        now = time.localtime()
-        cur = None
-        for m in iface.get("traffic", {}).get("month", []):
-            d = m.get("date", {})
-            if d.get("year") == now.tm_year and d.get("month") == now.tm_mon:
-                cur = m
-                break
-        if cur is None:
-            return None
-        rx, tx = cur.get("rx", 0), cur.get("tx", 0)
+        today = date.today()
+        start, end = cycle_bounds(today)
+        rx = tx = 0
+        for m in iface.get("traffic", {}).get("day", []):
+            dd = m.get("date", {})
+            try:
+                day = date(dd["year"], dd["month"], dd["day"])
+            except Exception:
+                continue
+            if start <= day <= today:
+                rx += m.get("rx", 0)
+                tx += m.get("tx", 0)
         used = rx + tx
         left = YUNYOU_QUOTA_GB * (1024 ** 3) - used
-        return (f"本月已用 {_fmt_gb(used)}（入站 {_fmt_gb(rx)} / 出站 {_fmt_gb(tx)}）"
-                f"，剩约 {_fmt_gb(left)}（{YUNYOU_QUOTA_GB}GB/月）")
+        return (start, end, rx, tx, used, left)
+    except Exception:
+        return None
+
+
+def boot_traffic():
+    """自这次开机以来的流量（/proc/net/dev 计数器），返回 (入站字节, 出站字节)。"""
+    try:
+        best = None
+        with open("/proc/net/dev") as f:
+            for line in f:
+                if ":" not in line:
+                    continue
+                name, rest = line.split(":", 1)
+                if name.strip() == "lo":
+                    continue
+                parts = rest.split()
+                rx, tx = int(parts[0]), int(parts[8])
+                if best is None or rx + tx > best[0] + best[1]:
+                    best = (rx, tx)
+        return best
+    except Exception:
+        return None
+
+
+def uptime_str():
+    try:
+        with open("/proc/uptime") as f:
+            up = float(f.read().split()[0])
+        days, rem = divmod(int(up), 86400)
+        hours, rem = divmod(rem, 3600)
+        return f"{days} 天 {hours} 小时" if days else f"{hours} 小时 {rem // 60} 分"
     except Exception:
         return None
 
 
 def traffic_status():
-    """本月流量（读 vnstat），没有 vnstat 或算不出就返回 None。"""
+    """流量：两行——本周期（每月 18 号重置）+ 自这次开机以来。
+    两部分各自独立算，vnstat 没有也不影响开机那行；都算不出才返回 None。"""
+    lines = []
     try:
         vnstat = shutil.which("vnstat") or "/usr/bin/vnstat"
-        out = subprocess.run([vnstat, "--json", "m"], capture_output=True,
+        out = subprocess.run([vnstat, "--json", "d"], capture_output=True,
                              text=True, timeout=10)
-        return parse_traffic(out.stdout)
+        parsed = parse_traffic_cycle(out.stdout)
+        if parsed:
+            start, end, rx, tx, used, left = parsed
+            lines.append(f"本周期（{start.month}月{start.day}日–{end.month}月{end.day}日）"
+                         f"已用 {_fmt_gb(used)}（入站 {_fmt_gb(rx)} / 出站 {_fmt_gb(tx)}）"
+                         f"，剩约 {_fmt_gb(left)}（{YUNYOU_QUOTA_GB}GB/周期）")
     except Exception:
-        return None
+        pass
+    try:
+        boot = boot_traffic()
+        up = uptime_str()
+        if boot and up:
+            lines.append(f"开机 {up}以来：{_fmt_gb(boot[0] + boot[1])}"
+                         f"（入站 {_fmt_gb(boot[0])} / 出站 {_fmt_gb(boot[1])}）")
+    except Exception:
+        pass
+    return "\n".join(lines) if lines else None
 
 
 def dates_status():
@@ -347,7 +408,7 @@ def format_status(sites, nodes, local=None, traffic=None, dates=None):
         lines.append(local)
     if traffic:
         lines.append("— 流量 —")
-        lines.append(traffic)
+        lines.extend(traffic.split("\n"))
     if dates:
         lines.append("— 到期 —")
         lines.extend(dates)
@@ -420,7 +481,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     await update.message.reply_text(
         "我是你的状态机器人。底部按键：查状态（查全部）、查单个（点一个站只查它）、"
-        "本月流量、重启节点（要点两次确认）。"
+        "流量统计、重启节点（要点两次确认）。"
         "我每 5 分钟自动巡查一次，哪个挂了、恢复了会推你。",
         reply_markup=MAIN_KEYBOARD,
     )
@@ -440,7 +501,7 @@ async def on_text_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _send_status(update.message)
     elif t == "🎯 查单个":
         await update.message.reply_text("点一个，只查它：", reply_markup=pick_keyboard())
-    elif t == "📊 本月流量":
+    elif t == "📊 流量统计":
         tr = await asyncio.to_thread(traffic_status)
         await update.message.reply_text(tr if tr else "查不到流量数据（这台机器上没有 vnstat）")
     elif t == "🔄 重启节点":
