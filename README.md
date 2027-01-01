@@ -37,7 +37,13 @@ Telegram 状态机器人，跑在 DeployVera 免费容器上。发 `/status` 查
 - 2027-01-01 13:24 实测一次：重启成功，状态 active、443 通（代理断了两三秒）
 - 只有 ALLOWED_USER_ID 能用；DeployVera 备份上没有 sing-box，点了会报失败
 
-## 环境变量（在 DeployVera 面板里填）
+## 查日志（2027-01-01 14:08 上线）
+
+- 底部“📋 查日志”→ 选 sing-box / Caddy / 机器人自己 → 看最近 6 小时的报错
+- journalctl 的 -p 过滤对 sing-box/Caddy 没用（它们写 INFO 级日志，ERROR 只在文本里），所以按文本关键字筛
+- 自产噪音单独折叠：sing-box 的 Reality 握手失败（探端口的无效连接，包括机器人自己的端口检查）、Caddy 里机器人自己的检查造成的断开
+- Caddy 的 JSON 日志解析成“时间 logger: msg — error”；机器人自己的 traceback 只取最后一行（异常本身）
+- 2027-01-01 14:08 实测：sing-box 6 小时无报错（85 条握手失败已折叠）；Caddy 2 条真警告（客户端中途断开）；机器人自己 4 条 Conflict（13:05 DeployVera 备份和云悠同时跑的 409 冲突，备份已停，不用管）
 
 | 变量 | 说明 |
 | --- | --- |
