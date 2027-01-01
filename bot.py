@@ -19,6 +19,7 @@ BOT_TOKEN、ALLOWED_USER_ID、SUB_URL 从环境变量读。
 import asyncio
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
